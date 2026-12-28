@@ -74,7 +74,7 @@ class SmoothRecorderApp(QMainWindow):
 
         self.ui_timer = QTimer()
         self.ui_timer.timeout.connect(self.render_preview_frame)
-        self.ui_timer.start(30)
+        self.ui_timer.start(16)
 
     def get_devices(self):
         cams, mics = [], []
@@ -380,7 +380,7 @@ class SmoothRecorderApp(QMainWindow):
                     w, h = map(int, res.split("x"))
                     cap.set(cv2.CAP_PROP_FRAME_WIDTH, w)
                     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
-                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                cap.set(cv2.CAP_PROP_BUFFERSIZE, 4)
                 for _ in range(3):
                     ret, frame = cap.read()
                     if ret and frame is not None and frame.size > 0:
@@ -434,8 +434,7 @@ class SmoothRecorderApp(QMainWindow):
         frame = self.latest_frame
         if frame is not None:
             self.latest_frame = None
-            small = frame[::2, ::2]
-            resized = cv2.resize(small, (self.preview_w, self.preview_h), interpolation=cv2.INTER_NEAREST)
+            resized = cv2.resize(frame, (self.preview_w, self.preview_h), interpolation=cv2.INTER_LINEAR)
             rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
             qimg = QImage(rgb.data, self.preview_w, self.preview_h, self.preview_w * 3, QImage.Format.Format_RGB888)
             self.video_label.setPixmap(QPixmap.fromImage(qimg))
@@ -469,7 +468,7 @@ class SmoothRecorderApp(QMainWindow):
             mic_name = self.mic_combo.currentText()
             cmd += ["-f", "dshow", "-i", f"audio={mic_name}", "-c:a", "aac", "-b:a", "192k"]
 
-        cmd += ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "20", "-pix_fmt", "yuv420p", out_mp4]
+        cmd += ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "16", "-pix_fmt", "yuv420p", out_mp4]
 
         self.record_proc = subprocess.Popen(
             cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
