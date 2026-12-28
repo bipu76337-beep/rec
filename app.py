@@ -272,7 +272,7 @@ class HybridRecorderApp:
         self.status_lbl.config(text="Saving MP4...", fg="#2563eb")
         self.update_tray_icon()
 
-                args_list = [self.temp_vid, self.temp_aud, self.final_mp4, list(self.audio_frames), hit_limit]
+        args_list = [self.temp_vid, self.temp_aud, self.final_mp4, list(self.audio_frames), hit_limit]
         worker = getattr(threading, "Thread")(target=self.finalize_file, args=args_list, daemon=True)
         worker.start()
 
