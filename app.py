@@ -372,12 +372,11 @@ class SmoothRecorderApp(QMainWindow):
             "-s", f"{w}x{h}", "-r", "30", "-i", "pipe:0"
         ]
         if use_audio:
-            cmd += ["-f", "dshow", "-i", f"audio={mic_name}", "-c:a", "aac", "-b:a", "192k"]
+            cmd += ["-f", "dshow", "-audio_buffer_size", "50", "-i", f"audio={mic_name}", "-c:a", "aac", "-b:a", "192k"]
 
         cmd += [
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
-            "-pix_fmt", "yuv420p",
-            "-movflags", "frag_keyframe+empty_moov",
+            "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+            "-crf", "18", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
             out_mp4
         ]
 
@@ -401,27 +400,39 @@ class SmoothRecorderApp(QMainWindow):
         if not self.is_recording:
             return
         self.is_recording = False
-        if self.record_proc:
-            try:
-                if self.record_proc.stdin:
-                    self.record_proc.stdin.flush()
-                    self.record_proc.stdin.close()
-                self.record_proc.wait(timeout=15)
-            except Exception:
-                self.record_proc.kill()
-            self.record_proc = None
+        proc = self.record_proc
+        log_file = self.ffmpeg_log
+        self.record_proc = None
+        self.ffmpeg_log = None
 
-        if self.ffmpeg_log:
-            try:
-                self.ffmpeg_log.close()
-            except Exception:
-                pass
-            self.ffmpeg_log = None
+        self.rec_btn.setEnabled(False)
+        self.rec_btn.setText("Saving...")
+        self.signals.status_signal.emit("Saving video...", "#2563eb")
+        self.update_tray_icon()
 
+        def _finalize():
+            if proc:
+                try:
+                    if proc.stdin:
+                        proc.stdin.flush()
+                        proc.stdin.close()
+                    proc.wait(timeout=30)
+                except Exception:
+                    proc.kill()
+            if log_file:
+                try:
+                    log_file.close()
+                except Exception:
+                    pass
+            QTimer.singleShot(0, lambda: self._on_save_complete(hit_limit))
+
+        threading.Thread(target=_finalize, daemon=True).start()
+
+    def _on_save_complete(self, hit_limit=False):
+        self.rec_btn.setEnabled(True)
         self.rec_btn.setText("● Start Recording (F12)")
         self.rec_btn.setStyleSheet("background-color: #dc2626; color: white; font-weight: bold; padding: 6px 14px;")
         self.signals.status_signal.emit("Saved! Ready", "#16a34a")
-        self.update_tray_icon()
 
         if hit_limit:
             act = self.after_combo.currentText()
