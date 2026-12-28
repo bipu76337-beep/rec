@@ -10,6 +10,7 @@ from datetime import datetime
 
 try:
     import cv2
+    from cv2_enumerate_cameras import enumerate_cameras
     import numpy as np
     from PyQt6.QtWidgets import (
         QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
@@ -77,6 +78,18 @@ class SmoothRecorderApp(QMainWindow):
 
     def get_devices(self):
         cams, mics = [], []
+        self.cam_map = {}
+        try:
+            for cam_info in enumerate_cameras(cv2.CAP_MSMF):
+                if cam_info.name not in self.cam_map:
+                    self.cam_map[cam_info.name] = (cam_info.index, cv2.CAP_MSMF)
+                    cams.append(cam_info.name)
+            for cam_info in enumerate_cameras(cv2.CAP_DSHOW):
+                if cam_info.name not in self.cam_map:
+                    self.cam_map[cam_info.name] = (cam_info.index, cv2.CAP_DSHOW)
+                    cams.append(cam_info.name)
+        except Exception:
+            pass
         try:
             cmd = [self.ffmpeg_exe, "-list_devices", "true", "-f", "dshow", "-i", "dummy"]
             res = subprocess.run(
@@ -84,9 +97,6 @@ class SmoothRecorderApp(QMainWindow):
                 text=True, encoding="utf-8", errors="ignore", creationflags=0x08000000
             )
             for line in res.stderr.splitlines():
-                m_vid = re.search(r'"([^"]+)"\s*\(video\)', line)
-                if m_vid and m_vid.group(1) not in cams:
-                    cams.append(m_vid.group(1))
                 m_aud = re.search(r'"([^"]+)"\s*\(audio\)', line)
                 if m_aud and m_aud.group(1) not in mics:
                     mics.append(m_aud.group(1))
@@ -187,6 +197,18 @@ class SmoothRecorderApp(QMainWindow):
 
     def get_devices(self):
         cams, mics = [], []
+        self.cam_map = {}
+        try:
+            for cam_info in enumerate_cameras(cv2.CAP_MSMF):
+                if cam_info.name not in self.cam_map:
+                    self.cam_map[cam_info.name] = (cam_info.index, cv2.CAP_MSMF)
+                    cams.append(cam_info.name)
+            for cam_info in enumerate_cameras(cv2.CAP_DSHOW):
+                if cam_info.name not in self.cam_map:
+                    self.cam_map[cam_info.name] = (cam_info.index, cv2.CAP_DSHOW)
+                    cams.append(cam_info.name)
+        except Exception:
+            pass
         try:
             cmd = [self.ffmpeg_exe, "-list_devices", "true", "-f", "dshow", "-i", "dummy"]
             res = subprocess.run(
@@ -194,9 +216,6 @@ class SmoothRecorderApp(QMainWindow):
                 text=True, encoding="utf-8", errors="ignore", creationflags=0x08000000
             )
             for line in res.stderr.splitlines():
-                m_vid = re.search(r'"([^"]+)"\s*\(video\)', line)
-                if m_vid and m_vid.group(1) not in cams:
-                    cams.append(m_vid.group(1))
                 m_aud = re.search(r'"([^"]+)"\s*\(audio\)', line)
                 if m_aud and m_aud.group(1) not in mics:
                     mics.append(m_aud.group(1))
@@ -346,18 +365,23 @@ class SmoothRecorderApp(QMainWindow):
         getattr(threading, "Thread")(target=self._connect_worker, args=(gen, cam_idx, cam_name, res), daemon=True).start()
 
     def _connect_worker(self, gen, cam_idx, cam_name, res):
+        real_idx, real_backend = self.cam_map.get(cam_name, (cam_idx, cv2.CAP_MSMF))
         chosen_cap = None
-        for backend in [cv2.CAP_DSHOW, cv2.CAP_MSMF]:
+        for backend in [real_backend, cv2.CAP_MSMF, cv2.CAP_DSHOW]:
             if gen != self.connect_gen:
                 return
-            cap = cv2.VideoCapture(cam_idx, backend)
+            cap = cv2.VideoCapture(real_idx, backend)
             if cap.isOpened():
                 if res != "Auto (Native)":
                     w, h = map(int, res.split("x"))
                     cap.set(cv2.CAP_PROP_FRAME_WIDTH, w)
                     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
                 cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-                ret, frame = cap.read()
+                for _ in range(3):
+                    ret, frame = cap.read()
+                    if ret and frame is not None and frame.size > 0:
+                        break
+                    time.sleep(0.1)
                 if ret and frame is not None and frame.size > 0:
                     chosen_cap = cap
                     self.latest_frame = frame
