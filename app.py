@@ -466,9 +466,9 @@ class SmoothRecorderApp(QMainWindow):
         ]
         if use_audio:
             mic_name = self.mic_combo.currentText()
-            cmd += ["-f", "dshow", "-i", f"audio={mic_name}", "-c:a", "aac", "-b:a", "192k"]
+            cmd += ["-f", "dshow", "-i", f"audio={mic_name}", "-c:a", "aac", "-b:a", "320k"]
 
-        cmd += ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "16", "-pix_fmt", "yuv420p", out_mp4]
+        cmd += ["-c:v", "libx264", "-preset", "faster", "-crf", "12", "-pix_fmt", "yuv420p", out_mp4]
 
         self.record_proc = subprocess.Popen(
             cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
