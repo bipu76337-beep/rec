@@ -346,30 +346,23 @@ class SmoothRecorderApp(QMainWindow):
         getattr(threading, "Thread")(target=self._connect_worker, args=(gen, cam_idx, cam_name, res), daemon=True).start()
 
     def _connect_worker(self, gen, cam_idx, cam_name, res):
-        backends = [cv2.CAP_MSMF, cv2.CAP_DSHOW]
-        candidate_indices = [cam_idx] + [i for i in range(5) if i != cam_idx]
-
         chosen_cap = None
-        for backend in backends:
-            for idx in candidate_indices:
-                if gen != self.connect_gen:
-                    return
-                cap = cv2.VideoCapture(idx, backend)
-                if cap.isOpened():
-                    if res != "Auto (Native)":
-                        w, h = map(int, res.split("x"))
-                        cap.set(cv2.CAP_PROP_FRAME_WIDTH, w)
-                        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
-                    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-                    ret, frame = cap.read()
-                    if ret and frame is not None and frame.size > 0:
-                        if idx == cam_idx or np.mean(frame) > 2.0:
-                            chosen_cap = cap
-                            self.latest_frame = frame
-                            break
-                cap.release()
-            if chosen_cap is not None:
-                break
+        for backend in [cv2.CAP_DSHOW, cv2.CAP_MSMF]:
+            if gen != self.connect_gen:
+                return
+            cap = cv2.VideoCapture(cam_idx, backend)
+            if cap.isOpened():
+                if res != "Auto (Native)":
+                    w, h = map(int, res.split("x"))
+                    cap.set(cv2.CAP_PROP_FRAME_WIDTH, w)
+                    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
+                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                ret, frame = cap.read()
+                if ret and frame is not None and frame.size > 0:
+                    chosen_cap = cap
+                    self.latest_frame = frame
+                    break
+            cap.release()
 
         if gen != self.connect_gen:
             if chosen_cap:
