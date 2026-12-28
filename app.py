@@ -117,6 +117,15 @@
     def start_recording(self):
         if self.is_recording or not self.cameras:
             return
+        self.cameras = self.get_dshow_devices(video=True)
+        self.mics = self.get_dshow_devices(video=False)
+        self.cam_combo.blockSignals(True)
+        self.cam_combo.clear()
+        self.cam_combo.addItems(self.cameras if self.cameras else ["No Camera Found"])
+        self.cam_combo.blockSignals(False)
+        self.mic_combo.clear()
+        self.mic_combo.addItems(self.mics if self.mics else ["No Microphone Found"])
+        self.restart_preview_stream()
 
         self.preview_running = False
         self.stop_ffmpeg_proc(self.preview_proc)
@@ -281,6 +290,9 @@
             self.tray_icon.stop()
         os._exit(0)
 
+    def render_preview_frame(self):
+        if not self.isVisible():
+            return
 
 if __name__ == "__main__":
     try:
