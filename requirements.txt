@@ -1,9 +1,0 @@
-PyQt6
-opencv-python-headless
-cv2-enumerate-cameras
-numpy
-pyinstaller
-pystray
-pillow
-keyboard
-imageio-ffmpeg
