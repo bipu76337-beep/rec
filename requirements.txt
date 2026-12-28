@@ -1,7 +1,8 @@
 PyQt6
+opencv-python
+numpy
 pyinstaller
 pystray
 pillow
-pygrabber
 keyboard
 imageio-ffmpeg

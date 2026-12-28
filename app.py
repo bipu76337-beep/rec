@@ -9,6 +9,8 @@ import threading
 from datetime import datetime
 
 try:
+    import cv2
+    import numpy as np
     from PyQt6.QtWidgets import (
         QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
         QLabel, QComboBox, QPushButton, QCheckBox, QFileDialog
@@ -41,10 +43,10 @@ class SmoothRecorderApp(QMainWindow):
 
         self.ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
         self.is_recording = False
-        self.preview_proc = None
         self.record_proc = None
-        self.preview_running = False
-        self.latest_rgb_bytes = None
+        self.cam_running = True
+        self.cap = None
+        self.latest_frame = None
         self.frame_lock = threading.Lock()
         self.rec_start_time = 0
 
@@ -56,10 +58,9 @@ class SmoothRecorderApp(QMainWindow):
         self.signals.show_win_signal.connect(self.restore_window)
         self.signals.status_signal.connect(self.update_status_label)
 
-        self.cameras, self.mics = self.get_ffmpeg_dshow_devices()
-
+        self.cameras, self.mics = self.get_dshow_devices()
         self.init_ui()
-        self.start_preview_stream()
+        self.open_camera()
 
         try:
             keyboard.add_hotkey("F12", lambda: self.signals.toggle_rec_signal.emit())
@@ -67,16 +68,15 @@ class SmoothRecorderApp(QMainWindow):
             pass
 
         self.tray_icon = None
-        t_tray = getattr(threading, "Thread")(target=self.run_tray, daemon=True)
-        t_tray.start()
+        getattr(threading, "Thread")(target=self.run_tray, daemon=True).start()
+        getattr(threading, "Thread")(target=self.capture_worker, daemon=True).start()
 
         self.ui_timer = QTimer()
         self.ui_timer.timeout.connect(self.render_preview_frame)
         self.ui_timer.start(16)
 
-    def get_ffmpeg_dshow_devices(self):
-        cams = []
-        mics = []
+    def get_dshow_devices(self):
+        cams, mics = [], []
         try:
             cmd = [self.ffmpeg_exe, "-list_devices", "true", "-f", "dshow", "-i", "dummy"]
             res = subprocess.run(
@@ -105,9 +105,13 @@ class SmoothRecorderApp(QMainWindow):
         row1 = QHBoxLayout()
         row1.addWidget(QLabel("<b>Camera:</b>"))
         self.cam_combo = QComboBox()
-        self.cam_combo.addItems(self.cameras if self.cameras else ["No Camera Found"])
+        self.cam_combo.addItems(self.cameras if self.cameras else ["Camera 0", "Camera 1", "Camera 2"])
+        for i, c in enumerate(self.cameras):
+            if "gopro" in c.lower():
+                self.cam_combo.setCurrentIndex(i)
+                break
         self.cam_combo.setMinimumWidth(210)
-        self.cam_combo.currentIndexChanged.connect(self.restart_preview_stream)
+        self.cam_combo.currentIndexChanged.connect(self.open_camera)
         row1.addWidget(self.cam_combo)
 
         refresh_btn = QPushButton("↻")
@@ -117,8 +121,8 @@ class SmoothRecorderApp(QMainWindow):
 
         row1.addWidget(QLabel("<b>Res:</b>"))
         self.res_combo = QComboBox()
-        self.res_combo.addItems(["1920x1080", "1280x720", "640x480"])
-        self.res_combo.currentIndexChanged.connect(self.restart_preview_stream)
+        self.res_combo.addItems(["Auto (Native)", "1920x1080", "1280x720", "640x480"])
+        self.res_combo.currentIndexChanged.connect(self.open_camera)
         row1.addWidget(self.res_combo)
 
         self.rec_btn = QPushButton("● Start Recording (F12)")
@@ -181,3 +185,261 @@ class SmoothRecorderApp(QMainWindow):
         self.video_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.video_label.setStyleSheet("background-color: #111111; color: #aaaaaa; font-size: 14px;")
         main_layout.addWidget(self.video_label, alignment=Qt.AlignmentFlag.AlignCenter)
+
+    def refresh_devices(self):
+        if self.is_recording:
+            return
+        prev_cam = self.cam_combo.currentText()
+        prev_mic = self.mic_combo.currentText()
+        self.cameras, self.mics = self.get_dshow_devices()
+
+        self.cam_combo.blockSignals(True)
+        self.cam_combo.clear()
+        self.cam_combo.addItems(self.cameras if self.cameras else ["Camera 0", "Camera 1", "Camera 2"])
+        if prev_cam in self.cameras:
+            self.cam_combo.setCurrentText(prev_cam)
+        self.cam_combo.blockSignals(False)
+
+        self.mic_combo.clear()
+        self.mic_combo.addItems(self.mics if self.mics else ["No Microphone Found"])
+        if prev_mic in self.mics:
+            self.mic_combo.setCurrentText(prev_mic)
+
+        self.open_camera()
+
+    def change_folder(self):
+        folder = QFileDialog.getExistingDirectory(self, "Select Save Folder", self.save_folder)
+        if folder:
+            self.save_folder = folder
+            self.folder_lbl.setText(f"Folder: {self.save_folder}")
+
+    def update_status_label(self, text, color):
+        self.status_lbl.setText(text)
+        self.status_lbl.setStyleSheet(f"color: {color}; font-weight: bold;")
+
+    def open_camera(self):
+        if self.is_recording:
+            return
+        cam_idx = self.cam_combo.currentIndex()
+        cam_name = self.cam_combo.currentText()
+        res = self.res_combo.currentText()
+        self.signals.status_signal.emit("Connecting...", "#2563eb")
+        self.video_label.setText(f"Connecting to {cam_name}...")
+        getattr(threading, "Thread")(target=self._connect_worker, args=(cam_idx, res), daemon=True).start()
+
+    def _connect_worker(self, cam_idx, res):
+        with self.frame_lock:
+            if self.cap is not None:
+                self.cap.release()
+                self.cap = None
+            self.latest_frame = None
+
+        cap = cv2.VideoCapture(cam_idx, cv2.CAP_MSMF)
+        if not cap.isOpened():
+            cap = cv2.VideoCapture(cam_idx, cv2.CAP_DSHOW)
+
+        if cap.isOpened():
+            if res != "Auto (Native)":
+                w, h = map(int, res.split("x"))
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, w)
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
+            aw = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+            ah = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            with self.frame_lock:
+                self.cap = cap
+            self.signals.status_signal.emit(f"Live ({aw}x{ah})", "#16a34a")
+        else:
+            self.signals.status_signal.emit("Camera inactive (check GoPro/Canon app)", "#dc2626")
+
+    def capture_worker(self):
+        while self.cam_running:
+            frame = None
+            with self.frame_lock:
+                if self.cap is not None and self.cap.isOpened():
+                    ret, frame = self.cap.read()
+                    if not ret or frame is None or frame.size == 0:
+                        frame = None
+
+            if frame is not None:
+                with self.frame_lock:
+                    self.latest_frame = frame
+
+                if self.is_recording and self.record_proc and self.record_proc.stdin:
+                    try:
+                        self.record_proc.stdin.write(frame.tobytes())
+                    except Exception:
+                        pass
+            else:
+                time.sleep(0.01)
+
+    def render_preview_frame(self):
+        if self.is_recording:
+            limit_mins = self.get_limit_mins()
+            if limit_mins > 0 and (time.time() - self.rec_start_time) >= (limit_mins * 60):
+                self.stop_recording(hit_limit=True)
+                return
+
+        if not self.isVisible():
+            return
+
+        frame = None
+        with self.frame_lock:
+            if self.latest_frame is not None:
+                frame = self.latest_frame
+                self.latest_frame = None
+
+        if frame is not None:
+            resized = cv2.resize(frame, (self.preview_w, self.preview_h), interpolation=cv2.INTER_LINEAR)
+            rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+            qimg = QImage(rgb.data, self.preview_w, self.preview_h, self.preview_w * 3, QImage.Format.Format_RGB888)
+            self.video_label.setPixmap(QPixmap.fromImage(qimg))
+
+    def get_limit_mins(self):
+        val = self.split_combo.currentText()
+        return 0 if "No Limit" in val else int(val.split()[0])
+
+    def toggle_recording(self):
+        if self.is_recording:
+            self.stop_recording(hit_limit=False)
+        else:
+            self.start_recording()
+
+    def start_recording(self):
+        if self.is_recording or self.cap is None or not self.cap.isOpened():
+            return
+
+        w = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 1920
+        h = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 1080
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        out_mp4 = os.path.join(self.save_folder, f"rec_{timestamp}.mp4")
+
+        use_audio = self.audio_chk.isChecked() and bool(self.mics)
+        cmd = [
+            self.ffmpeg_exe, "-y",
+            "-f", "rawvideo", "-pix_fmt", "bgr24",
+            "-s", f"{w}x{h}", "-r", "30", "-i", "pipe:0"
+        ]
+        if use_audio:
+            mic_name = self.mic_combo.currentText()
+            cmd += ["-f", "dshow", "-i", f"audio={mic_name}", "-c:a", "aac", "-b:a", "192k"]
+
+        cmd += ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "20", "-pix_fmt", "yuv420p", out_mp4]
+
+        self.record_proc = subprocess.Popen(
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, creationflags=0x08000000
+        )
+        self.is_recording = True
+        self.rec_start_time = time.time()
+        self.rec_btn.setText("■ Stop Recording (F12)")
+        self.rec_btn.setStyleSheet("background-color: #333333; color: white; font-weight: bold; padding: 6px 14px;")
+        self.signals.status_signal.emit("● Recording...", "#dc2626")
+        self.update_tray_icon()
+
+    def stop_recording(self, hit_limit=False):
+        if not self.is_recording:
+            return
+        self.is_recording = False
+        if self.record_proc:
+            try:
+                self.record_proc.stdin.close()
+                self.record_proc.wait(timeout=4)
+            except Exception:
+                self.record_proc.kill()
+            self.record_proc = None
+
+        self.rec_btn.setText("● Start Recording (F12)")
+        self.rec_btn.setStyleSheet("background-color: #dc2626; color: white; font-weight: bold; padding: 6px 14px;")
+        self.signals.status_signal.emit("Saved! Ready", "#16a34a")
+        self.update_tray_icon()
+
+        if hit_limit:
+            act = self.after_combo.currentText()
+            if "Start New" in act:
+                self.start_recording()
+            elif "Exit" in act:
+                self.quit_app()
+            elif "Shutdown" in act:
+                os.system("shutdown /s /t 5")
+            elif "Hibernate" in act:
+                os.system("shutdown /h")
+
+    def closeEvent(self, event):
+        event.ignore()
+        self.hide()
+
+    def restore_window(self):
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def create_icon_image(self, recording=False):
+        img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+        color = (220, 38, 38, 255) if recording else (22, 163, 74, 255)
+        draw.ellipse((6, 6, 58, 58), fill=color)
+        return img
+
+    def update_tray_icon(self):
+        if self.tray_icon:
+            self.tray_icon.icon = self.create_icon_image(self.is_recording)
+            self.tray_icon.update_menu()
+
+    def run_tray(self):
+        menu = pystray.Menu(
+            pystray.MenuItem("Open Window", lambda: self.signals.show_win_signal.emit(), default=True),
+            pystray.MenuItem(
+                lambda item: "Stop Recording (F12)" if self.is_recording else "Start Recording (F12)",
+                lambda: self.signals.toggle_rec_signal.emit()
+            ),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Quit", self.quit_app)
+        )
+        self.tray_icon = pystray.Icon("SmoothRecorder", self.create_icon_image(False), "Webcam Recorder", menu)
+        self.tray_icon.run()
+
+    def is_startup_enabled(self):
+        try:
+            key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", 0, winreg.KEY_READ)
+            winreg.QueryValueEx(key, "GoProSmoothRecorder")
+            winreg.CloseKey(key)
+            return True
+        except Exception:
+            return False
+
+    def toggle_startup(self):
+        key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_ALL_ACCESS)
+        if self.startup_chk.isChecked():
+            winreg.SetValueEx(key, "GoProSmoothRecorder", 0, winreg.REG_SZ, f'"{sys.executable}"')
+        else:
+            try:
+                winreg.DeleteValue(key, "GoProSmoothRecorder")
+            except Exception:
+                pass
+        winreg.CloseKey(key)
+
+    def quit_app(self, icon=None, item=None):
+        self.cam_running = False
+        self.is_recording = False
+        if self.record_proc:
+            self.record_proc.kill()
+        with self.frame_lock:
+            if self.cap:
+                self.cap.release()
+        if self.tray_icon:
+            self.tray_icon.stop()
+        os._exit(0)
+
+if __name__ == "__main__":
+    try:
+        app = QApplication(sys.argv)
+        app.setQuitOnLastWindowClosed(False)
+        win = SmoothRecorderApp()
+        win.show()
+        sys.exit(app.exec())
+    except Exception:
+        with open("crash_log.txt", "w") as f:
+            f.write(traceback.format_exc())
