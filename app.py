@@ -354,17 +354,21 @@ class SmoothRecorderApp(QMainWindow):
         old_cap = self.cap
         self.cap = None
         self.latest_frame = None
-        if old_cap is not None:
-            getattr(threading, "Thread")(target=old_cap.release, daemon=True).start()
 
         cam_idx = self.cam_combo.currentIndex()
         cam_name = self.cam_combo.currentText()
         res = self.res_combo.currentText()
         self.signals.status_signal.emit("Connecting...", "#2563eb")
         self.video_label.setText(f"Connecting to {cam_name}...")
-        getattr(threading, "Thread")(target=self._connect_worker, args=(gen, cam_idx, cam_name, res), daemon=True).start()
+        getattr(threading, "Thread")(target=self._connect_worker, args=(gen, cam_idx, cam_name, res, old_cap), daemon=True).start()
 
-    def _connect_worker(self, gen, cam_idx, cam_name, res):
+    def _connect_worker(self, gen, cam_idx, cam_name, res, old_cap=None):
+        if old_cap is not None:
+            try:
+                old_cap.release()
+            except Exception:
+                pass
+            time.sleep(0.15)
         real_idx, real_backend = self.cam_map.get(cam_name, (cam_idx, cv2.CAP_MSMF))
         chosen_cap = None
         for backend in [real_backend, cv2.CAP_MSMF, cv2.CAP_DSHOW]:
