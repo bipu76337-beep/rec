@@ -1,3 +1,10 @@
 opencv-python
 pillow
 pyinstaller
+pystray
+sounddevice
+scipy
+numpy
+pygrabber
+keyboard
+imageio-ffmpeg
