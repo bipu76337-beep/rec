@@ -11,6 +11,7 @@ from datetime import datetime
 try:
     import cv2
     import numpy as np
+    from pygrabber.dshow_graph import FilterGraph
     from PyQt6.QtWidgets import (
         QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
         QLabel, QComboBox, QPushButton, QCheckBox, QFileDialog
@@ -46,8 +47,8 @@ class SmoothRecorderApp(QMainWindow):
         self.record_proc = None
         self.cam_running = True
         self.cap = None
+        self.cap_lock = threading.Lock()
         self.latest_frame = None
-        self.frame_lock = threading.Lock()
         self.rec_start_time = 0
 
         self.preview_w = 854
@@ -58,7 +59,7 @@ class SmoothRecorderApp(QMainWindow):
         self.signals.show_win_signal.connect(self.restore_window)
         self.signals.status_signal.connect(self.update_status_label)
 
-        self.cameras, self.mics = self.get_dshow_devices()
+        self.cameras, self.mics = self.get_devices()
         self.init_ui()
         self.open_camera()
 
@@ -73,10 +74,15 @@ class SmoothRecorderApp(QMainWindow):
 
         self.ui_timer = QTimer()
         self.ui_timer.timeout.connect(self.render_preview_frame)
-        self.ui_timer.start(16)
+        self.ui_timer.start(30)
 
-    def get_dshow_devices(self):
+    def get_devices(self):
         cams, mics = [], []
+        try:
+            graph = FilterGraph()
+            cams = graph.get_input_devices() or []
+        except Exception:
+            pass
         try:
             cmd = [self.ffmpeg_exe, "-list_devices", "true", "-f", "dshow", "-i", "dummy"]
             res = subprocess.run(
@@ -84,13 +90,13 @@ class SmoothRecorderApp(QMainWindow):
                 text=True, encoding="utf-8", errors="ignore", creationflags=0x08000000
             )
             for line in res.stderr.splitlines():
-                match = re.search(r'"([^"]+)"\s*\((video|audio)\)', line)
-                if match:
-                    name, kind = match.group(1), match.group(2)
-                    if kind == "video" and name not in cams:
-                        cams.append(name)
-                    elif kind == "audio" and name not in mics:
-                        mics.append(name)
+                m_aud = re.search(r'"([^"]+)"\s*\(audio\)', line)
+                if m_aud and m_aud.group(1) not in mics:
+                    mics.append(m_aud.group(1))
+                if not cams:
+                    m_vid = re.search(r'"([^"]+)"\s*\(video\)', line)
+                    if m_vid and m_vid.group(1) not in cams:
+                        cams.append(m_vid.group(1))
         except Exception:
             pass
         return cams, mics
@@ -191,7 +197,7 @@ class SmoothRecorderApp(QMainWindow):
             return
         prev_cam = self.cam_combo.currentText()
         prev_mic = self.mic_combo.currentText()
-        self.cameras, self.mics = self.get_dshow_devices()
+        self.cameras, self.mics = self.get_devices()
 
         self.cam_combo.blockSignals(True)
         self.cam_combo.clear()
@@ -228,15 +234,16 @@ class SmoothRecorderApp(QMainWindow):
         getattr(threading, "Thread")(target=self._connect_worker, args=(cam_idx, res), daemon=True).start()
 
     def _connect_worker(self, cam_idx, res):
-        with self.frame_lock:
+        with self.cap_lock:
             if self.cap is not None:
                 self.cap.release()
                 self.cap = None
             self.latest_frame = None
 
-        cap = cv2.VideoCapture(cam_idx, cv2.CAP_MSMF)
+        # CAP_DSHOW matches FilterGraph's exact camera index order
+        cap = cv2.VideoCapture(cam_idx, cv2.CAP_DSHOW)
         if not cap.isOpened():
-            cap = cv2.VideoCapture(cam_idx, cv2.CAP_DSHOW)
+            cap = cv2.VideoCapture(cam_idx, cv2.CAP_MSMF)
 
         if cap.isOpened():
             if res != "Auto (Native)":
@@ -245,34 +252,40 @@ class SmoothRecorderApp(QMainWindow):
                 cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
             cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
 
-            aw = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-            ah = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-            with self.frame_lock:
-                self.cap = cap
-            self.signals.status_signal.emit(f"Live ({aw}x{ah})", "#16a34a")
+            # Read 2 frames to verify live stream is active
+            ret, frame = cap.read()
+            if not ret or frame is None:
+                time.sleep(0.2)
+                ret, frame = cap.read()
+
+            if ret and frame is not None:
+                h, w = frame.shape[:2]
+                self.latest_frame = frame
+                with self.cap_lock:
+                    self.cap = cap
+                self.signals.status_signal.emit(f"Live ({w}x{h})", "#16a34a")
+            else:
+                cap.release()
+                self.signals.status_signal.emit("Stream blank (open GoPro/Canon app)", "#dc2626")
         else:
-            self.signals.status_signal.emit("Camera inactive (check GoPro/Canon app)", "#dc2626")
+            self.signals.status_signal.emit("Camera failed to open", "#dc2626")
 
     def capture_worker(self):
         while self.cam_running:
-            frame = None
-            with self.frame_lock:
-                if self.cap is not None and self.cap.isOpened():
-                    ret, frame = self.cap.read()
-                    if not ret or frame is None or frame.size == 0:
-                        frame = None
-
-            if frame is not None:
-                with self.frame_lock:
+            cap_ref = self.cap
+            if cap_ref is not None and cap_ref.isOpened():
+                ret, frame = cap_ref.read()
+                if ret and frame is not None and frame.size > 0:
                     self.latest_frame = frame
-
-                if self.is_recording and self.record_proc and self.record_proc.stdin:
-                    try:
-                        self.record_proc.stdin.write(frame.tobytes())
-                    except Exception:
-                        pass
+                    if self.is_recording and self.record_proc and self.record_proc.stdin:
+                        try:
+                            self.record_proc.stdin.write(frame.tobytes())
+                        except Exception:
+                            pass
+                else:
+                    time.sleep(0.01)
             else:
-                time.sleep(0.01)
+                time.sleep(0.02)
 
     def render_preview_frame(self):
         if self.is_recording:
@@ -284,14 +297,12 @@ class SmoothRecorderApp(QMainWindow):
         if not self.isVisible():
             return
 
-        frame = None
-        with self.frame_lock:
-            if self.latest_frame is not None:
-                frame = self.latest_frame
-                self.latest_frame = None
-
+        frame = self.latest_frame
         if frame is not None:
-            resized = cv2.resize(frame, (self.preview_w, self.preview_h), interpolation=cv2.INTER_LINEAR)
+            self.latest_frame = None
+            # Fast 2x subsampling cuts CPU resize time by 75%
+            small = frame[::2, ::2]
+            resized = cv2.resize(small, (self.preview_w, self.preview_h), interpolation=cv2.INTER_NEAREST)
             rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
             qimg = QImage(rgb.data, self.preview_w, self.preview_h, self.preview_w * 3, QImage.Format.Format_RGB888)
             self.video_label.setPixmap(QPixmap.fromImage(qimg))
@@ -426,7 +437,7 @@ class SmoothRecorderApp(QMainWindow):
         self.is_recording = False
         if self.record_proc:
             self.record_proc.kill()
-        with self.frame_lock:
+        with self.cap_lock:
             if self.cap:
                 self.cap.release()
         if self.tray_icon:
